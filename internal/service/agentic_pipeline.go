@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"ragflow/internal/dao"
 	"strings"
 	"time"
 
@@ -257,6 +258,9 @@ func (s *ChatPipelineService) agenticRag(
 		// StartToThink marker is emitted once and EndToThink fires when the
 		// agent's final answer arrives.
 		thinking := false
+		// Team-shared datasets live in their OWNER's index (ragflow_<owner>),
+		// not the chat owner's: retrieve and resolve citations as that owner.
+		retrievalTenant := agenticRetrievalTenant(runCtx, chat)
 		var reasoning strings.Builder
 		final, runErr := agentic_rag.Run(runCtx, agentic_rag.Input{
 			Model:           model,
@@ -264,7 +268,7 @@ func (s *ChatPipelineService) agenticRag(
 			Messages:        agentMessages,
 			TemplateID:      mode,
 			Template:        &tmpl,
-			TenantID:        chat.TenantID,
+			TenantID:        retrievalTenant,
 			UserID:          userID,
 			DatasetIDs:      chatDatasetIDs(chat),
 			DocIDs:          docIDs,
@@ -341,7 +345,7 @@ func (s *ChatPipelineService) agenticRag(
 		}
 		reference := map[string]interface{}{}
 		if quote {
-			reference, answer = s.buildAgenticReference(ctx, chat.TenantID, chatDatasetIDs(chat), answer, registry)
+			reference, answer = s.buildAgenticReference(ctx, retrievalTenant, chatDatasetIDs(chat), answer, registry)
 		} else {
 			if len(agentic_rag.CitedIDsFromMarkers(answer, registry)) > 0 || len(agentic_rag.ExtractCitedChunkIDs(answer)) > 0 {
 				common.InfoCtx(ctx, "agentic citations suppressed by quote=false")
@@ -371,6 +375,32 @@ func (s *ChatPipelineService) agenticRag(
 	}()
 
 	return out, nil
+}
+
+// agenticRetrievalTenant returns the tenant whose index holds the chat's
+// datasets. A team-shared dataset is indexed under its owner's tenant
+// (ragflow_<owner tenant>), so retrieving under the chat owner's tenant finds
+// nothing. When every bound dataset has the same owner, retrieve as that
+// owner; datasets spread over several owners keep the chat tenant (unchanged
+// behaviour) and log a warning.
+func agenticRetrievalTenant(ctx context.Context, chat *entity.Chat) string {
+	ids := chatDatasetIDs(chat)
+	if len(ids) == 0 {
+		return chat.TenantID
+	}
+	kbs, err := dao.NewKnowledgebaseDAO().GetByIDs(ctx, dao.DB, ids)
+	if err != nil || len(kbs) == 0 {
+		return chat.TenantID
+	}
+	owner := kbs[0].TenantID
+	for _, kb := range kbs[1:] {
+		if kb.TenantID != owner {
+			common.WarnCtx(ctx, "agentic_rag: datasets span several owner tenants, retrieving as chat tenant",
+				zap.String("chat_id", chat.ID))
+			return chat.TenantID
+		}
+	}
+	return owner
 }
 
 // agenticUsageFields renders a turn's LLM cost as structured log fields.
